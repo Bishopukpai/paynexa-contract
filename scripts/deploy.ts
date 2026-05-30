@@ -1,16 +1,21 @@
 import { ethers } from "hardhat";
+import * as dotenv from "dotenv";
+dotenv.config();
 
 async function main() {
   const correctPlatformWallet = "0x2cA46069dF9Fa13733C8ac1A0fCEFFf55ef37AF8"; 
 
+  // 1. Get the deployer's wallet signer explicitly
+  const [deployer] = await ethers.getSigners();
+  console.log(`Deploying contracts with the account: ${deployer.address}`);
+
+  // 2. Pass the deployer signer directly into the contract factory
+  const Gateway = await ethers.getContractFactory("PaynexaGateway", deployer);
+  
   console.log("Deploying PaynexaGateway...");
 
-  // Get the factory
-  const Gateway = await ethers.getContractFactory("PaynexaGateway");
-  
-  // Deploy with the address
-  // If TypeScript still complains, you can use: await Gateway.deploy(correctPlatformWallet as any);
-  const gateway = await Gateway.deploy(correctPlatformWallet as any);
+  // 3. Deploy the contract
+  const gateway = await Gateway.deploy(correctPlatformWallet);
 
   await gateway.waitForDeployment();
 
