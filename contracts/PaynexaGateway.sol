@@ -1,33 +1,114 @@
+
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.20;
 
 import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
-import "@openzeppelin/contracts/access/Ownable.sol";
+import "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import "@openzeppelin/contracts/access/Ownable2Step.sol";
 
-contract PaynexaGateway is Ownable {
-    // We now set this as a variable instead of a constant
+contract PaynexaGateway is Ownable2Step {
+    using SafeERC20 for IERC20;
+
     address public platformWallet;
-    uint256 public constant FEE_PERCENT = 15; // 1.5%
 
-    event PaymentProcessed(address indexed customer, address indexed merchant, uint256 totalAmount, uint256 fee);
+    uint256 public constant FEE_PERCENT = 15;
+    uint256 public constant FEE_DENOMINATOR = 1000;
 
-    // The address is set when you deploy
-    constructor(address _initialPlatformWallet) Ownable(msg.sender) {
-        platformWallet = _initialPlatformWallet;
+    mapping(address => bool) public supportedTokens;
+
+    event PaymentProcessed(
+        address indexed customer,
+        address indexed merchant,
+        address indexed token,
+        uint256 totalAmount,
+        uint256 fee,
+        uint256 merchantAmount
+    );
+
+    event PlatformWalletUpdated(
+        address indexed oldWallet,
+        address indexed newWallet
+    );
+
+    event TokenSupportUpdated(
+        address indexed token,
+        bool supported
+    );
+
+    constructor(
+        address initialPlatformWallet
+    ) Ownable(msg.sender) {
+        require(
+            initialPlatformWallet != address(0),
+            "Invalid platform wallet"
+        );
+
+        platformWallet = initialPlatformWallet;
     }
 
-    // This function lets you change the wallet later WITHOUT redeploying!
-    function setPlatformWallet(address _newWallet) external onlyOwner {
-        platformWallet = _newWallet;
+    function setPlatformWallet(
+        address newWallet
+    ) external onlyOwner {
+        require(
+            newWallet != address(0),
+            "Invalid platform wallet"
+        );
+
+        address oldWallet = platformWallet;
+        platformWallet = newWallet;
+
+        emit PlatformWalletUpdated(oldWallet, newWallet);
     }
 
-    function payMerchant(address _token, address _merchant, uint256 _amount) external {
-        uint256 fee = (_amount * FEE_PERCENT) / 1000;
-        uint256 merchantAmount = _amount - fee;
+    function setSupportedToken(
+        address token,
+        bool status
+    ) external onlyOwner {
+        require(token != address(0), "Invalid token");
 
-        require(IERC20(_token).transferFrom(msg.sender, platformWallet, fee), "Platform fee failed");
-        require(IERC20(_token).transferFrom(msg.sender, _merchant, merchantAmount), "Merchant payment failed");
+        supportedTokens[token] = status;
 
-        emit PaymentProcessed(msg.sender, _merchant, _amount, fee);
+        emit TokenSupportUpdated(token, status);
+    }
+
+    function payMerchant(
+        address token,
+        address merchant,
+        uint256 amount
+    ) external {
+        require(token != address(0), "Invalid token");
+        require(merchant != address(0), "Invalid merchant");
+        require(merchant != address(this), "Invalid merchant");
+        require(amount > 0, "Amount must be greater than zero");
+        require(supportedTokens[token], "Unsupported token");
+
+        uint256 fee = (amount * FEE_PERCENT) / FEE_DENOMINATOR;
+
+        require(fee > 0, "Payment amount too small");
+
+        uint256 merchantAmount = amount - fee;
+
+        IERC20 paymentToken = IERC20(token);
+
+        paymentToken.safeTransferFrom(
+            msg.sender,
+            platformWallet,
+            fee
+        );
+
+        paymentToken.safeTransferFrom(
+            msg.sender,
+            merchant,
+            merchantAmount
+        );
+
+        emit PaymentProcessed(
+            msg.sender,
+            merchant,
+            token,
+            amount,
+            fee,
+            merchantAmount
+        );
     }
 }
