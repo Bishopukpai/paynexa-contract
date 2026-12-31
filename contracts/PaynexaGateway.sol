@@ -1,6 +1,5 @@
-
 // SPDX-License-Identifier: MIT
-pragma solidity ^0.8.20;
+pragma solidity >=0.8.20 <0.10.0;
 
 import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
@@ -43,7 +42,18 @@ contract PaynexaGateway is Ownable2Step {
             "Invalid platform wallet"
         );
 
+        require(
+            initialPlatformWallet != address(this),
+            "Platform wallet cannot be gateway"
+        );
+
         platformWallet = initialPlatformWallet;
+    }
+
+    // Prevent ownership from being permanently abandoned.
+    // Ownership can still be transferred using Ownable2Step.
+    function renounceOwnership() public override onlyOwner {
+        revert("Ownership renunciation disabled");
     }
 
     function setPlatformWallet(
@@ -52,6 +62,11 @@ contract PaynexaGateway is Ownable2Step {
         require(
             newWallet != address(0),
             "Invalid platform wallet"
+        );
+
+        require(
+            newWallet != address(this),
+            "Platform wallet cannot be gateway"
         );
 
         address oldWallet = platformWallet;
@@ -65,6 +80,15 @@ contract PaynexaGateway is Ownable2Step {
         bool status
     ) external onlyOwner {
         require(token != address(0), "Invalid token");
+
+        // Only allow addresses containing contract code
+        // when enabling token support.
+        if (status) {
+            require(
+                token.code.length > 0,
+                "Token is not a contract"
+            );
+        }
 
         supportedTokens[token] = status;
 

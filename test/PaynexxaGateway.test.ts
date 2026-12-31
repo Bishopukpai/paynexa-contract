@@ -1,6 +1,7 @@
 import { loadFixture } from "@nomicfoundation/hardhat-toolbox/network-helpers";
 import { expect } from "chai";
 import hre from "hardhat";
+import type { PaynexaGateway } from "../typechain-types";
 
 // =====================================================
 // PAYNEXA GATEWAY TEST SUITE
@@ -170,6 +171,14 @@ describe("PaynexaGateway", function () {
       ).to.be.revertedWith("Invalid platform wallet");
     });
 
+    it("Should reject changing the platform wallet to the gateway address", async function () {
+      const { gateway } = await loadFixture(deployGatewayFixture);
+
+      await expect(
+        gateway.setPlatformWallet(await gateway.getAddress())
+      ).to.be.revertedWith("Platform wallet cannot be gateway");
+    });
+
     it("Should allow changing the platform wallet to another valid address", async function () {
       const { gateway, otherAccount } =
         await loadFixture(deployGatewayFixture);
@@ -243,13 +252,26 @@ describe("PaynexaGateway", function () {
   describe("Token Support", function () {
 
     it("Should allow the owner to enable token support", async function () {
-      const { gateway, otherAccount } =
+      const { gateway, owner } =
         await loadFixture(deployGatewayFixture);
 
-      await gateway.setSupportedToken(otherAccount.address, true);
+      const Token = await hre.ethers.getContractFactory(
+        "MockERC20",
+        owner
+      );
+
+      const newToken = await Token.deploy(
+        "New Test Token",
+        "NTT"
+      );
+
+      await newToken.waitForDeployment();
+      const tokenAddress = await newToken.getAddress();
+
+      await gateway.setSupportedToken(tokenAddress, true);
 
       expect(
-        await gateway.supportedTokens(otherAccount.address)
+        await gateway.supportedTokens(tokenAddress)
       ).to.equal(true);
     });
 
@@ -273,14 +295,16 @@ describe("PaynexaGateway", function () {
     });
 
     it("Should emit TokenSupportUpdated when token support changes", async function () {
-      const { gateway, otherAccount } =
+      const { gateway, token } =
         await loadFixture(deployGatewayFixture);
 
+      const tokenAddress = await token.getAddress();
+
       await expect(
-        gateway.setSupportedToken(otherAccount.address, true)
+        gateway.setSupportedToken(tokenAddress, false)
       )
         .to.emit(gateway, "TokenSupportUpdated")
-        .withArgs(otherAccount.address, true);
+        .withArgs(tokenAddress, false);
     });
 
     it("Should reject payments using unsupported tokens", async function () {
@@ -539,6 +563,17 @@ describe("PaynexaGateway", function () {
   // =====================================================
 
   describe("Ownership Transfer", function () {
+
+    it("Should prevent the owner from renouncing ownership", async function () {
+      const { gateway, owner } =
+        await loadFixture(deployGatewayFixture);
+
+      await expect(
+        gateway.renounceOwnership()
+      ).to.be.revertedWith("Ownership renunciation disabled");
+
+      expect(await gateway.owner()).to.equal(owner.address);
+    });
 
     it("Should allow the owner to initiate ownership transfer", async function () {
       const { gateway, newOwner } =
@@ -846,18 +881,16 @@ describe("PaynexaGateway", function () {
     describe("Non-standard and Adversarial Tokens", function () {
 
       it("Should reject an address with no token contract code", async function () {
-        const { gateway, customer, merchant, otherAccount } =
+        const { gateway, otherAccount } =
           await loadFixture(deployGatewayFixture);
 
-        await gateway.setSupportedToken(otherAccount.address, true);
-
         await expect(
-          gateway.connect(customer).payMerchant(
-            otherAccount.address,
-            merchant.address,
-            10000n
-          )
-        ).to.be.reverted;
+          gateway.setSupportedToken(otherAccount.address, true)
+        ).to.be.revertedWith("Token is not a contract");
+
+        expect(
+          await gateway.supportedTokens(otherAccount.address)
+        ).to.equal(false);
       });
 
       it("Should reject transfers when the token is paused", async function () {
@@ -1054,5 +1087,467 @@ describe("PaynexaGateway", function () {
     });
 
   });
+
+  // =====================================================
+  // STAGE 3.2: REENTRANCY AND EXTERNAL-CALL TESTS
+  // =====================================================
+
+  describe("Stage 3.2: Reentrancy and External-Call Tests", function () {
+
+    async function deployReentrantFixture() {
+      const [, platformWallet, customer, merchant, attacker] =
+        await hre.ethers.getSigners();
+
+      const Gateway = await hre.ethers.getContractFactory("PaynexaGateway");
+
+      const gateway = (await Gateway.deploy(
+        platformWallet.address
+      )) as unknown as PaynexaGateway;
+
+      await gateway.waitForDeployment();
+
+      const ReentrantToken = await hre.ethers.getContractFactory(
+        "ReentrantERC20"
+      );
+
+      // Use any here because TypeChain has not generated an exported
+      // ReentrantERC20 type in this project.
+      const token: any = await ReentrantToken.deploy();
+
+      await token.waitForDeployment();
+
+      const tokenAddress = await token.getAddress();
+      const gatewayAddress = await gateway.getAddress();
+
+      await gateway.setSupportedToken(tokenAddress, true);
+
+      const amount = hre.ethers.parseUnits("10000", 18);
+
+      // Fund the customer for the normal payment.
+      await token.mint(customer.address, amount);
+
+      await token.connect(customer).approve(
+        gatewayAddress,
+        amount
+      );
+
+      // Fund the token contract so it can attempt its own nested payment.
+      await token.mint(tokenAddress, amount);
+
+      return {
+        platformWallet,
+        customer,
+        merchant,
+        attacker,
+        gateway,
+        token,
+        amount,
+      };
+    }
+
+    it("Should detect and execute reentrancy during the first transferFrom", async function () {
+      const {
+        platformWallet,
+        customer,
+        merchant,
+        attacker,
+        gateway,
+        token,
+        amount,
+      } = await deployReentrantFixture();
+
+      await token.configureAttack(
+        await gateway.getAddress(),
+        attacker.address,
+        amount,
+        1
+      );
+
+      await gateway.connect(customer).payMerchant(
+        await token.getAddress(),
+        merchant.address,
+        amount
+      );
+
+      const fee = amount * 15n / 1000n;
+      const merchantAmount = amount - fee;
+
+      expect(await token.attackAttempted()).to.equal(true);
+      expect(await token.reentrySucceeded()).to.equal(true);
+
+      // The normal customer payment was completed.
+      expect(await token.balanceOf(merchant.address)).to.equal(merchantAmount);
+
+      // The nested payment was made from the token contract's own balance.
+      expect(await token.balanceOf(attacker.address)).to.equal(merchantAmount);
+
+      // Both payments paid the platform fee.
+      expect(await token.balanceOf(platformWallet.address)).to.equal(fee * 2n);
+
+      // The token contract's funded balance was spent by the nested payment.
+      expect(await token.balanceOf(await token.getAddress())).to.equal(0n);
+    });
+
+    it("Should detect and execute reentrancy during the second transferFrom", async function () {
+      const {
+        platformWallet,
+        customer,
+        merchant,
+        attacker,
+        gateway,
+        token,
+        amount,
+      } = await deployReentrantFixture();
+
+      await token.configureAttack(
+        await gateway.getAddress(),
+        attacker.address,
+        amount,
+        2
+      );
+
+      await gateway.connect(customer).payMerchant(
+        await token.getAddress(),
+        merchant.address,
+        amount
+      );
+
+      const fee = amount * 15n / 1000n;
+      const merchantAmount = amount - fee;
+
+      expect(await token.attackAttempted()).to.equal(true);
+      expect(await token.reentrySucceeded()).to.equal(true);
+
+      expect(await token.balanceOf(merchant.address)).to.equal(merchantAmount);
+      expect(await token.balanceOf(attacker.address)).to.equal(merchantAmount);
+      expect(await token.balanceOf(platformWallet.address)).to.equal(fee * 2n);
+      expect(await token.balanceOf(await token.getAddress())).to.equal(0n);
+    });
+
+    it("Should not allow a failed nested payment to prevent the original payment", async function () {
+      const {
+        customer,
+        merchant,
+        gateway,
+        token,
+        amount,
+      } = await deployReentrantFixture();
+
+      // Configure the attack to trigger on the first transfer.
+      await token.configureAttack(
+        await gateway.getAddress(),
+        merchant.address,
+        amount * 2n,
+        1
+      );
+
+      // The token contract only has enough funds for a smaller nested payment.
+      // This nested payment should fail, while the outer payment should succeed.
+      await gateway.connect(customer).payMerchant(
+        await token.getAddress(),
+        merchant.address,
+        amount
+      );
+
+      expect(await token.attackAttempted()).to.equal(true);
+      expect(await token.reentrySucceeded()).to.equal(false);
+
+      expect(await token.balanceOf(merchant.address)).to.equal(
+        amount - (amount * 15n / 1000n)
+      );
+    });
+
+    it("Should revert the entire payment if the second transferFrom fails", async function () {
+      const {
+        platformWallet,
+        customer,
+        merchant,
+        gateway,
+        token,
+        amount,
+      } = await deployReentrantFixture();
+
+      // The first transferFrom succeeds.
+      // The second transferFrom deliberately reverts.
+      await token.setFailOnCall(2);
+
+      const customerBalanceBefore = await token.balanceOf(customer.address);
+      const platformBalanceBefore = await token.balanceOf(platformWallet.address);
+      const merchantBalanceBefore = await token.balanceOf(merchant.address);
+
+      await expect(
+        gateway.connect(customer).payMerchant(
+          await token.getAddress(),
+          merchant.address,
+          amount
+        )
+      ).to.be.revertedWith("Mock second transfer failure");
+
+      // The first transfer must also be rolled back.
+      expect(await token.balanceOf(customer.address)).to.equal(customerBalanceBefore);
+      expect(await token.balanceOf(platformWallet.address)).to.equal(platformBalanceBefore);
+      expect(await token.balanceOf(merchant.address)).to.equal(merchantBalanceBefore);
+
+      // The first transfer's allowance consumption must also be rolled back.
+      expect(
+        await token.allowance(customer.address, await gateway.getAddress())
+      ).to.equal(amount);
+    });
+
+  });
+
+
+  // =====================================================
+  // STAGE 3.3: ACCESS CONTROL AND OWNERSHIP ATTACK TESTS
+  // =====================================================
+
+  describe("Stage 3.3: Access Control and Ownership Attack Tests", function () {
+
+    describe("Non-owner Administrative Access", function () {
+
+      it("Should prevent a non-owner from enabling a new supported token", async function () {
+        const { gateway, owner, otherAccount } =
+          await loadFixture(deployGatewayFixture);
+
+        const Token = await hre.ethers.getContractFactory(
+          "MockERC20",
+          owner
+        );
+
+        const newToken = await Token.deploy(
+          "Unauthorized Token",
+          "UTK"
+        );
+
+        await newToken.waitForDeployment();
+
+        const tokenAddress = await newToken.getAddress();
+
+        await expect(
+          gateway.connect(otherAccount).setSupportedToken(
+            tokenAddress,
+            true
+          )
+        )
+          .to.be.revertedWithCustomError(
+            gateway,
+            "OwnableUnauthorizedAccount"
+          )
+          .withArgs(otherAccount.address);
+
+        expect(
+          await gateway.supportedTokens(tokenAddress)
+        ).to.equal(false);
+      });
+
+      it("Should prevent a non-owner from disabling an already supported token", async function () {
+        const { gateway, token, otherAccount } =
+          await loadFixture(deployGatewayFixture);
+
+        const tokenAddress = await token.getAddress();
+
+        expect(
+          await gateway.supportedTokens(tokenAddress)
+        ).to.equal(true);
+
+        await expect(
+          gateway.connect(otherAccount).setSupportedToken(
+            tokenAddress,
+            false
+          )
+        )
+          .to.be.revertedWithCustomError(
+            gateway,
+            "OwnableUnauthorizedAccount"
+          )
+          .withArgs(otherAccount.address);
+
+        expect(
+          await gateway.supportedTokens(tokenAddress)
+        ).to.equal(true);
+      });
+
+    });
+
+    describe("Pending Ownership Security", function () {
+
+      it("Should keep the current owner in control until ownership is accepted", async function () {
+        const {
+          gateway,
+          owner,
+          newOwner,
+          otherAccount
+        } = await loadFixture(deployGatewayFixture);
+
+        await gateway.transferOwnership(newOwner.address);
+
+        expect(await gateway.owner()).to.equal(owner.address);
+        expect(await gateway.pendingOwner()).to.equal(newOwner.address);
+
+        // The current owner must retain administrative privileges.
+        await gateway.setPlatformWallet(otherAccount.address);
+
+        expect(
+          await gateway.platformWallet()
+        ).to.equal(otherAccount.address);
+
+        // The pending owner must not have administrative privileges yet.
+        await expect(
+          gateway.connect(newOwner).setPlatformWallet(
+            newOwner.address
+          )
+        )
+          .to.be.revertedWithCustomError(
+            gateway,
+            "OwnableUnauthorizedAccount"
+          )
+          .withArgs(newOwner.address);
+      });
+
+      it("Should prevent an attacker from replacing the pending owner", async function () {
+        const {
+          gateway,
+          newOwner,
+          otherAccount
+        } = await loadFixture(deployGatewayFixture);
+
+        await gateway.transferOwnership(newOwner.address);
+
+        await expect(
+          gateway.connect(otherAccount).transferOwnership(
+            otherAccount.address
+          )
+        )
+          .to.be.revertedWithCustomError(
+            gateway,
+            "OwnableUnauthorizedAccount"
+          )
+          .withArgs(otherAccount.address);
+
+        expect(
+          await gateway.pendingOwner()
+        ).to.equal(newOwner.address);
+      });
+
+      it("Should prevent a cancelled pending owner from accepting ownership", async function () {
+        const {
+          gateway,
+          owner,
+          newOwner
+        } = await loadFixture(deployGatewayFixture);
+
+        await gateway.transferOwnership(newOwner.address);
+
+        // The current owner cancels the pending transfer.
+        await gateway.transferOwnership(hre.ethers.ZeroAddress);
+
+        expect(
+          await gateway.pendingOwner()
+        ).to.equal(hre.ethers.ZeroAddress);
+
+        // The former pending owner must no longer be able to accept.
+        await expect(
+          gateway.connect(newOwner).acceptOwnership()
+        )
+          .to.be.revertedWithCustomError(
+            gateway,
+            "OwnableUnauthorizedAccount"
+          )
+          .withArgs(newOwner.address);
+
+        expect(await gateway.owner()).to.equal(owner.address);
+      });
+
+    });
+
+    describe("Ownership Transfer Privileges", function () {
+
+      it("Should revoke all administrative privileges from the old owner after ownership transfer", async function () {
+        const {
+          gateway,
+          owner,
+          newOwner,
+          token,
+          otherAccount
+        } = await loadFixture(deployGatewayFixture);
+
+        const tokenAddress = await token.getAddress();
+
+        // Transfer ownership completely.
+        await gateway.transferOwnership(newOwner.address);
+        await gateway.connect(newOwner).acceptOwnership();
+
+        expect(await gateway.owner()).to.equal(newOwner.address);
+
+        // The former owner must not change the platform wallet.
+        await expect(
+          gateway.connect(owner).setPlatformWallet(
+            otherAccount.address
+          )
+        )
+          .to.be.revertedWithCustomError(
+            gateway,
+            "OwnableUnauthorizedAccount"
+          )
+          .withArgs(owner.address);
+
+        // The former owner must not disable supported tokens.
+        await expect(
+          gateway.connect(owner).setSupportedToken(
+            tokenAddress,
+            false
+          )
+        )
+          .to.be.revertedWithCustomError(
+            gateway,
+            "OwnableUnauthorizedAccount"
+          )
+          .withArgs(owner.address);
+
+        // Administrative state must remain unchanged.
+        expect(
+          await gateway.platformWallet()
+        ).not.to.equal(otherAccount.address);
+
+        expect(
+          await gateway.supportedTokens(tokenAddress)
+        ).to.equal(true);
+      });
+
+      it("Should grant administrative privileges to the new owner after ownership transfer", async function () {
+        const {
+          gateway,
+          newOwner,
+          otherAccount,
+          token
+        } = await loadFixture(deployGatewayFixture);
+
+        await gateway.transferOwnership(newOwner.address);
+        await gateway.connect(newOwner).acceptOwnership();
+
+        // New owner changes the platform wallet.
+        await gateway.connect(newOwner).setPlatformWallet(
+          otherAccount.address
+        );
+
+        expect(
+          await gateway.platformWallet()
+        ).to.equal(otherAccount.address);
+
+        // New owner disables a supported token.
+        await gateway.connect(newOwner).setSupportedToken(
+          await token.getAddress(),
+          false
+        );
+
+        expect(
+          await gateway.supportedTokens(await token.getAddress())
+        ).to.equal(false);
+      });
+
+    });
+
+  });
+
 
 });
